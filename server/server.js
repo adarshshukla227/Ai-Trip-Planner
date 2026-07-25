@@ -8,6 +8,7 @@ const cookieParser = require("cookie-parser");
 const http = require("http");
 const socketIo = require("socket.io");
 const path = require("path");
+const fs = require("fs");
 require("dotenv").config();
 
 // Import middleware
@@ -105,10 +106,9 @@ app.use(
   })
 );
 app.use(express.urlencoded({ extended: true, limit: "10mb" }));
-app.use(cookieParser()); // Parse cookies for refresh tokens
+app.use(cookieParser());
 
 // Trust proxy - enable for both development and production
-// This is required for rate limiting to work properly with X-Forwarded-For headers
 app.set("trust proxy", 1);
 
 // Static files with security headers
@@ -133,12 +133,117 @@ app.get("/api/health", (req, res) => {
   });
 });
 
-// API routes with specific rate limiting
+// =============================================
+// ROOT ROUTE HANDLER
+// =============================================
+app.get("/", (req, res) => {
+  // In production with built frontend
+  if (process.env.NODE_ENV === "production") {
+    const indexPath = path.join(__dirname, "../client/build", "index.html");
+    
+    if (fs.existsSync(indexPath)) {
+      return res.sendFile(indexPath);
+    }
+  }
+  
+  // Development or no frontend built - return API info
+  res.status(200).json({
+    success: true,
+    name: "AI Trip Planner API",
+    version: process.env.npm_package_version || "1.0.0",
+    environment: process.env.NODE_ENV || "development",
+    status: "operational",
+    endpoints: {
+      health: "/api/health",
+      auth: "/api/auth",
+      users: "/api/users",
+      trips: "/api/trips",
+      maps: "/api/maps",
+      ai: "/api/ai"
+    },
+    documentation: "API documentation available at /api/health",
+    timestamp: new Date().toISOString()
+  });
+});
+
+// API routes
 app.use("/api/auth", authRoutes);
 app.use("/api/users", userRoutes);
 app.use("/api/trips", tripRoutes);
 app.use("/api/maps", mapRoutes);
 app.use("/api/ai", aiRoutes);
+
+// =============================================
+// SERVE STATIC ASSETS IN PRODUCTION
+// =============================================
+if (process.env.NODE_ENV === "production") {
+  // Serve static files from the React build
+  const clientBuildPath = path.join(__dirname, "../client/build");
+  
+  if (fs.existsSync(clientBuildPath)) {
+    app.use(express.static(clientBuildPath));
+    logger.info("Serving static files from:", clientBuildPath);
+  } else {
+    logger.warn("Client build directory not found at:", clientBuildPath);
+  }
+  
+  // Catch-all route for React routing (must come after API routes)
+  app.get("*", (req, res) => {
+    // Skip API routes - they should have been handled above
+    if (req.originalUrl.startsWith("/api")) {
+      return res.status(404).json({
+        success: false,
+        message: "API route not found",
+        path: req.originalUrl
+      });
+    }
+    
+    const indexPath = path.join(__dirname, "../client/build", "index.html");
+    if (fs.existsSync(indexPath)) {
+      res.sendFile(indexPath);
+    } else {
+      res.status(404).json({
+        success: false,
+        message: "Frontend not built. Please build the client application.",
+        path: req.originalUrl
+      });
+    }
+  });
+}
+
+// =============================================
+// 404 HANDLER - FINAL CATCH-ALL
+// =============================================
+app.use("*", (req, res) => {
+  if (req.originalUrl.startsWith("/api")) {
+    logger.warn("API route not found:", {
+      url: req.originalUrl,
+      method: req.method,
+      ip: req.ip,
+    });
+
+    return res.status(404).json({
+      success: false,
+      message: "API route not found",
+      path: req.originalUrl,
+    });
+  }
+
+  // In production, try to serve the React app
+  if (process.env.NODE_ENV === "production") {
+    const indexPath = path.join(__dirname, "../client/build", "index.html");
+    if (fs.existsSync(indexPath)) {
+      return res.sendFile(indexPath);
+    }
+  }
+
+  // Fallback 404 response
+  res.status(404).json({
+    success: false,
+    message: "Route not found",
+    path: req.originalUrl,
+  });
+});
 
 // Enhanced error handling middleware
 app.use(errorLogger);
@@ -214,36 +319,7 @@ app.use((err, req, res, next) => {
   });
 });
 
-// Serve static assets in production
-if (process.env.NODE_ENV === "production") {
-  app.use(express.static(path.join(__dirname, "../client/build")));
-}
-
-// 404 handler
-app.use("*", (req, res) => {
-  // Return 404 for API routes or if not in production
-  if (
-    req.originalUrl.startsWith("/api") ||
-    process.env.NODE_ENV !== "production"
-  ) {
-    logger.warn("Route not found:", {
-      url: req.originalUrl,
-      method: req.method,
-      ip: req.ip,
-    });
-
-    return res.status(404).json({
-      success: false,
-      message: "Route not found",
-      path: req.originalUrl,
-    });
-  }
-
-  // Serve React app for all other routes in production
-  res.sendFile(path.resolve(__dirname, "../client/build", "index.html"));
-});
-
-// MongoDB connection with enhanced options
+// MongoDB connection
 const connectDB = async () => {
   try {
     const mongoOptions = {
@@ -267,7 +343,6 @@ const connectDB = async () => {
       readyState: conn.connection.readyState,
     });
 
-    // MongoDB event listeners
     mongoose.connection.on("error", (err) => {
       logger.error("MongoDB connection error:", err);
     });
@@ -285,22 +360,19 @@ const connectDB = async () => {
   }
 };
 
-// Graceful shutdown handling
+// Graceful shutdown
 const gracefulShutdown = async (signal) => {
   logger.info(`Received ${signal}, shutting down gracefully`);
 
   try {
-    // Close server
     server.close(() => {
       logger.info("HTTP server closed");
     });
 
-    // Close Socket.IO
     io.close(() => {
       logger.info("Socket.IO server closed");
     });
 
-    // Close MongoDB connection
     await mongoose.connection.close();
     logger.info("MongoDB connection closed");
 
@@ -311,11 +383,9 @@ const gracefulShutdown = async (signal) => {
   }
 };
 
-// Handle shutdown signals
 process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
 process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
-// Handle uncaught exceptions
 process.on("uncaughtException", (err) => {
   logger.error("Uncaught Exception:", err);
   gracefulShutdown("uncaughtException");
@@ -323,7 +393,6 @@ process.on("uncaughtException", (err) => {
 
 process.on("unhandledRejection", (reason, promise) => {
   logger.error("Unhandled Rejection at:", promise, "reason:", reason);
-  // Only shutdown in production, log in development
   if (process.env.NODE_ENV === "production") {
     gracefulShutdown("unhandledRejection");
   }
@@ -334,22 +403,21 @@ const PORT = process.env.PORT || 5000;
 
 const startServer = async () => {
   try {
-    // Connect to MongoDB (optional for development)
     try {
       await connectDB();
     } catch (mongoError) {
       logger.warn("MongoDB connection failed:", mongoError.message);
       if (process.env.NODE_ENV === "production") {
-        throw mongoError; // Fail in production if MongoDB is not available
+        throw mongoError;
       }
     }
 
-    // Start HTTP server
     server.listen(PORT, () => {
       console.log(`\n🚀 Server running on http://localhost:${PORT}`);
       console.log(`📊 Environment: ${process.env.NODE_ENV}`);
       console.log(`🔗 API: http://localhost:${PORT}/api`);
-      console.log(`✅ Health: http://localhost:${PORT}/api/health\n`);
+      console.log(`✅ Health: http://localhost:${PORT}/api/health`);
+      console.log(`🏠 Root: http://localhost:${PORT}/\n`);
     });
   } catch (error) {
     logger.error("Failed to start server:", error);
@@ -357,7 +425,6 @@ const startServer = async () => {
   }
 };
 
-// Handle startup
 startServer().catch((error) => {
   logger.error("Startup error:", error);
   process.exit(1);
